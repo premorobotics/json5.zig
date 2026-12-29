@@ -41,6 +41,13 @@
 //!   but simply emits their source form for some higher level code to make sense of.
 //! * This low-level implementation allows duplicate object keys,
 //!   and key/value pairs are emitted in the order they appear in the input.
+//!
+//! Notes on JSON5 comments: https://spec.json5.org/#comments
+//! * `// line` and `/* block */` wherever whitespace is allowed comments are allowed.
+//!   Comments are discarded and not emitted as tokens.
+//! * A line comment ends at LF, CR, U+2028, U+2029, or the end of the input.
+//! * Block comments do not nest.
+//! * Comments must be valid UTF-8.
 
 const Scanner = @This();
 const std = @import("std");
@@ -54,6 +61,13 @@ string_is_object_key: bool = false,
 stack: BitStack,
 value_start: usize = undefined,
 utf16_code_units: [2]u16 = undefined,
+
+/// Tracked separately from `state`, because comments can appear between any two tokens
+/// and `state` must still describe the surrounding syntax once the comment ends.
+comment_state: CommentState = .none,
+/// The bytes read so far of a non-ASCII code point inside a comment.
+comment_utf8: [4]u8 = undefined,
+comment_utf8_len: u3 = 0,
 
 input: []const u8 = "",
 cursor: usize = 0,
@@ -465,11 +479,11 @@ pub fn next(self: *@This()) NextError!Token {
                 ident_loop: while (self.cursor < self.input.len) {
                     const c = self.input[self.cursor];
                     switch (c) {
-                        ' ', '\t', '\r', '\n' => {
+                        // Whitespace or a comment, which `.post_value` skips.
+                        ' ', '\t', '\r', '\n', '/' => {
                             const result: Token = .{
                                 .identifier_name = self.takeValueSlice(),
                             };
-                            self.cursor += 1;
                             self.string_is_object_key = true;
                             self.state = .post_value;
                             return result;
@@ -1157,7 +1171,8 @@ pub fn next(self: *@This()) NextError!Token {
 
 /// Seeks ahead in the input until the first byte of the next token (or the end of the input)
 /// determines which type of token will be returned from the next `next*()` call.
-/// This function is idempotent, only advancing past commas, colons, and inter-token whitespace.
+/// This function is idempotent, only advancing past commas, colons, and inter-token whitespace
+/// and comments.
 pub fn peekNextTokenType(self: *@This()) PeekError!TokenType {
     state_loop: while (true) {
         switch (self.state) {
@@ -1339,6 +1354,19 @@ const State = enum {
     literal_nul,
 };
 
+const CommentState = enum {
+    /// Not in a comment.
+    none,
+    /// After the first `/`.
+    start,
+    /// In a `//` comment.
+    line,
+    /// In a `/*` comment.
+    block,
+    /// In a `/*` comment, after a `*` that may be the start of the closing `*/`.
+    block_star,
+};
+
 fn expectByte(self: *const @This()) !u8 {
     if (self.cursor < self.input.len) {
         return self.input[self.cursor];
@@ -1348,37 +1376,96 @@ fn expectByte(self: *const @This()) !u8 {
     return error.BufferUnderrun;
 }
 
-fn skipWhitespace(self: *@This()) void {
+/// Skips whitespace and comments.
+/// If the input buffer ends inside a comment, the next call resumes from `comment_state`.
+fn skipWhitespace(self: *@This()) error{SyntaxError}!void {
     while (self.cursor < self.input.len) : (self.cursor += 1) {
-        switch (self.input[self.cursor]) {
-            // Whitespace
-            ' ', '\t', '\r' => continue,
-            '\n' => {
-                if (self.diagnostics) |diag| {
-                    diag.line_number += 1;
-                    // This will count the newline itself,
-                    // which means a straight-forward subtraction will give a 1-based column number.
-                    diag.line_start_cursor = self.cursor;
-                }
-                continue;
+        const c = self.input[self.cursor];
+        switch (self.comment_state) {
+            .none => switch (c) {
+                ' ', '\t', '\r' => {},
+                '\n' => self.countNewline(),
+                '/' => self.comment_state = .start,
+                else => return,
             },
-            else => return,
+            .start => switch (c) {
+                '/' => self.comment_state = .line,
+                '*' => self.comment_state = .block,
+                else => return error.SyntaxError,
+            },
+            .line => switch (try self.commentCodepoint(c) orelse continue) {
+                '\n' => {
+                    self.countNewline();
+                    self.comment_state = .none;
+                },
+                '\r', 0x2028, 0x2029 => self.comment_state = .none,
+                else => {},
+            },
+            .block, .block_star => switch (try self.commentCodepoint(c) orelse continue) {
+                '*' => self.comment_state = .block_star,
+                '/' => self.comment_state = if (self.comment_state == .block_star) .none else .block,
+                '\n' => {
+                    self.countNewline();
+                    self.comment_state = .block;
+                },
+                else => self.comment_state = .block,
+            },
         }
     }
 }
 
+/// Call this with the cursor at a `\n`.
+fn countNewline(self: *@This()) void {
+    if (self.diagnostics) |diag| {
+        diag.line_number += 1;
+        // This will count the newline itself,
+        // which means a straight-forward subtraction will give a 1-based column number.
+        diag.line_start_cursor = self.cursor;
+    }
+}
+
+/// Validates the next byte of a comment as UTF-8.
+/// Returns the code point that the byte completes, or `null` if more bytes are needed.
+fn commentCodepoint(self: *@This(), byte: u8) error{SyntaxError}!?u21 {
+    if (self.comment_utf8_len == 0) {
+        if (byte < 0x80) return byte;
+        _ = std.unicode.utf8ByteSequenceLength(byte) catch return error.SyntaxError;
+    } else if (byte & 0b1100_0000 != 0b1000_0000) {
+        return error.SyntaxError; // Expected a continuation byte.
+    }
+
+    self.comment_utf8[self.comment_utf8_len] = byte;
+    self.comment_utf8_len += 1;
+
+    const sequence_len = std.unicode.utf8ByteSequenceLength(self.comment_utf8[0]) catch unreachable;
+    if (self.comment_utf8_len < sequence_len) return null;
+    self.comment_utf8_len = 0;
+    const bytes = self.comment_utf8;
+    return switch (sequence_len) {
+        2 => std.unicode.utf8Decode2(bytes[0..2].*),
+        3 => std.unicode.utf8Decode3(bytes[0..3].*),
+        4 => std.unicode.utf8Decode4(bytes),
+        else => unreachable,
+    } catch error.SyntaxError;
+}
+
 fn skipWhitespaceExpectByte(self: *@This()) !u8 {
-    self.skipWhitespace();
+    try self.skipWhitespace();
     return self.expectByte();
 }
 
 fn skipWhitespaceCheckEnd(self: *@This()) !bool {
-    self.skipWhitespace();
+    try self.skipWhitespace();
     if (self.cursor >= self.input.len) {
         // End of buffer.
         if (self.is_end_of_input) {
             // End of everything.
-            if (self.stackHeight() == 0) {
+            const comment_complete = switch (self.comment_state) {
+                .none => true,
+                .line => self.comment_utf8_len == 0,
+                .start, .block, .block_star => false,
+            };
+            if (self.stackHeight() == 0 and comment_complete) {
                 // We did it!
                 return true;
             }
@@ -1487,7 +1574,8 @@ pub fn validate(allocator: Allocator, s: []const u8) Allocator.Error!bool {
 ///    such as giving an input document that isn't JSON at all.
 ///  * `UnexpectedEndOfInput` is for signaling that everything's been
 ///    valid so far, but the input appears to be truncated for some reason.
-/// Note that a completely empty (or whitespace-only) input will give `UnexpectedEndOfInput`.
+/// Note that a completely empty (or whitespace-only, or comment-only) input
+/// will give `UnexpectedEndOfInput`.
 pub const Error = error{ SyntaxError, UnexpectedEndOfInput };
 
 /// Used by `json.reader`.
@@ -1509,6 +1597,7 @@ pub const default_buffer_size = 0x1000;
 ///  <number> = <It depends. See below.>
 ///  <string> = <It depends. See below.>
 /// ```
+/// Comments are discarded like whitespace, and have no corresponding token.
 ///
 /// What you get for `<number>` and `<string>` values depends on which `next*()` method you call:
 ///
